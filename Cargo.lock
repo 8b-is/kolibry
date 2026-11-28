@@ -4,14 +4,14 @@ version = 4
 
 [[package]]
 name = "kolibry-asm"
-version = "0.1.0"
+version = "0.2.2"
 dependencies = [
  "kolibry-core",
 ]
 
 [[package]]
 name = "kolibry-cli"
-version = "0.1.0"
+version = "0.2.2"
 dependencies = [
  "kolibry-asm",
  "kolibry-core",
@@ -22,22 +22,22 @@ dependencies = [
 
 [[package]]
 name = "kolibry-core"
-version = "0.1.0"
+version = "0.2.2"
 
 [[package]]
 name = "kolibry-gguf"
-version = "0.1.0"
+version = "0.2.2"
 
 [[package]]
 name = "kolibry-gpu"
-version = "0.1.0"
+version = "0.2.2"
 dependencies = [
  "kolibry-core",
 ]
 
 [[package]]
 name = "kolibry-tier"
-version = "0.1.0"
+version = "0.2.2"
 dependencies = [
  "kolibry-core",
 ]

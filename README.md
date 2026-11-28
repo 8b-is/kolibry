@@ -1,6 +1,6 @@
-# Kolibry
+# Kolibry `v0.2.2`
 
-Pure bare-metal assembly + `#![no_std]` Rust 2024 + native Metal/CUDA/PM4 inference & weight-programming engine — zero `crates.io` dependencies anywhere in the workspace.
+Pure bare-metal assembly + `#![no_std]` Rust 2024 + native Metal/CUDA/PM4 inference & weight-programming engine, zero `crates.io` dependencies anywhere in the workspace.
 
 Kolibry combines bare-metal AArch64 NEON `sdot`, `x86_64` AVX2 / AVX-512BW+VNNI, branchless Apple Metal 2-row ALU kernels inside a single `MTLCommandBuffer`, NVIDIA CUDA `sm_89`, and 64-byte aligned AMD CDNA3 Type-3 PM4 rings with exact `#![no_std]` **OmnispherePop (`8b-is/omnispherepop`)** 1.6-bpw (`pack5`) weight programming, GRPO diff overlays, RLVR sensitivity gating, orthogonal integer Hadamard pre-rotation, and single-CB L22 contrastive activation steering.
 
@@ -88,12 +88,13 @@ cargo run --release -p kolibry-cli -- ospop-audit
 cargo run --release -p kolibry-cli -- bench
 ```
 
-## DyadLang Verification & Causal Graph (`docs/dyad/`)
+## DyadLang Verification & `g8t.is` Capsules (`docs/dyad/`, `v0.2.2`)
 
-Formally modeled (`KolibryTieredMoE`) and verified with `DyadZeroToHero v0.2.1` (`ModelingToolkit` `Tsit5` + causal graph audit):
+Formally modeled (`KolibryTieredMoE`) and verified with `DyadZeroToHero v0.2.2` (`ModelingToolkit` `Tsit5` + causal graph audit) and [`g8t.is`](https://g8t.is/g8t/leaderboard):
 
 - Model & causal graph: [`docs/dyad/kolibry_tiered_moe.dyad`](./docs/dyad/kolibry_tiered_moe.dyad) · [`docs/dyad/kolibry_tiered_moe_graph.svg`](./docs/dyad/kolibry_tiered_moe_graph.svg)
 - Summary & verification receipt: [`docs/dyad/README.md`](./docs/dyad/README.md) · [`docs/dyad/verification_receipt.json`](./docs/dyad/verification_receipt.json)
+- `g8t.is` verified capsule: `kolibry_tiered_moe_gate_q16` (`(i64,i64,u32)->i64`, ID `fd31c7c01fa73078e905a23101685d5b`, `1/1` cycles/op, `23 B` `.text`, `7` ASM insns, `500 FKN`)
 
 ## License
 

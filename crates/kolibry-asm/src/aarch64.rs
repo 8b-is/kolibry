@@ -611,3 +611,100 @@ pub fn hadamard_wht_16_neon(block: &mut [i32; 16]) {
         );
     }
 }
+
+/// Compile-time 1.2 KB LUT mapping valid `pack5` byte (`0..=242`) -> 5 ternary `i8` weights.
+pub const PACK5_UNPACK_LUT: [[i8; 5]; 243] = {
+    let mut lut = [[0i8; 5]; 243];
+    let mut i = 0usize;
+    while i < 243 {
+        let mut v = i;
+        let mut k = 0usize;
+        while k < 5 {
+            lut[i][k] = (v % 3) as i8 - 1;
+            v /= 3;
+            k += 1;
+        }
+        i += 1;
+    }
+    lut
+};
+
+/// Bare-metal AArch64 NEON `sdot` GEMV over `omnispherepop` 1.6-bpw `pack5` rows.
+///
+/// Unpacks 16 `pack5` bytes (80 weights) per inner iteration and keeps all partial sums
+/// resident in a NEON `4x i32` register across the full row, reducing with `addv` ONCE.
+pub fn pack5_ternary_gemv_neon(
+    w_pack5: &[u8],
+    x: &[i8],
+    y_out: &mut [i32],
+    rows: usize,
+    cols: usize,
+) {
+    let stride = cols.div_ceil(5);
+    assert!(
+        w_pack5.len() >= rows.saturating_mul(stride) && x.len() >= cols && y_out.len() >= rows
+    );
+
+    #[cfg(target_feature = "dotprod")]
+    {
+        use core::arch::aarch64::{vaddvq_s32, vdupq_n_s32};
+        let full_chunks = cols / 80;
+        let tail_cols = cols - full_chunks * 80;
+        let mut w_tmp = [0i8; 80];
+
+        for (r, dst) in y_out[..rows].iter_mut().enumerate() {
+            let row_w = &w_pack5[r * stride..(r + 1) * stride];
+            // SAFETY: `vdupq_n_s32` requires only baseline AArch64 NEON.
+            let mut acc_v = unsafe { vdupq_n_s32(0) };
+            for chunk in 0..full_chunks {
+                let p = &row_w[chunk * 16..(chunk + 1) * 16];
+                for (j, &b) in p.iter().enumerate() {
+                    assert!(b < 243, "reserved pack5 byte >= 243");
+                    let dptr = unsafe { w_tmp.as_mut_ptr().add(j * 5) };
+                    let sptr = PACK5_UNPACK_LUT[b as usize].as_ptr();
+                    unsafe { core::ptr::copy_nonoverlapping(sptr, dptr, 5) };
+                }
+                let wp = w_tmp.as_ptr();
+                let xp = unsafe { x.as_ptr().add(chunk * 80) };
+                // SAFETY: `wp` covers 80 readable bytes, `xp` covers 80 readable bytes (`cols >= (chunk + 1) * 80`),
+                // `dotprod` is enabled under `#[cfg(target_feature = "dotprod")]`, and only caller-saved `v0..v7`
+                // are listed as scratch registers alongside `{acc}` (`vreg`).
+                unsafe {
+                    core::arch::asm!(
+                        "ld1 {{v0.16b, v1.16b, v2.16b, v3.16b}}, [{wp}], #64",
+                        "ldr q4, [{wp}]",
+                        "ld1 {{v5.16b, v6.16b, v7.16b}}, [{xp}], #48",
+                        "sdot {acc:v}.4s, v0.16b, v5.16b",
+                        "sdot {acc:v}.4s, v1.16b, v6.16b",
+                        "sdot {acc:v}.4s, v2.16b, v7.16b",
+                        "ldp q5, q6, [{xp}]",
+                        "sdot {acc:v}.4s, v3.16b, v5.16b",
+                        "sdot {acc:v}.4s, v4.16b, v6.16b",
+                        wp = inout(reg) wp => _,
+                        xp = inout(reg) xp => _,
+                        acc = inout(vreg) acc_v,
+                        out("v0") _, out("v1") _, out("v2") _, out("v3") _,
+                        out("v4") _, out("v5") _, out("v6") _, out("v7") _,
+                        options(nostack, readonly)
+                    );
+                }
+            }
+            // SAFETY: AArch64 NEON horizontal sum over final `4x i32` register lanes.
+            let mut sum = unsafe { vaddvq_s32(acc_v) };
+            if tail_cols > 0 {
+                sum += kolibry_core::ospop_pack5_dot_scalar(
+                    &row_w[full_chunks * 16..],
+                    &x[full_chunks * 80..],
+                    tail_cols,
+                );
+            }
+            *dst = sum;
+        }
+    }
+
+    #[cfg(not(target_feature = "dotprod"))]
+    {
+        let _ = PACK5_UNPACK_LUT;
+        kolibry_core::ospop_pack5_gemv_scalar(w_pack5, x, y_out, rows, cols);
+    }
+}

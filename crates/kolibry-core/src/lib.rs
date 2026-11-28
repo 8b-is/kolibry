@@ -8,9 +8,11 @@
 #![cfg_attr(not(test), no_std)]
 
 pub mod arena;
+pub mod ospop;
 pub mod quant;
 pub mod ratio;
 
 pub use arena::*;
+pub use ospop::*;
 pub use quant::*;
 pub use ratio::*;

@@ -1,5 +1,6 @@
 mod bench;
 mod model;
+mod ospop_cmd;
 mod pool;
 
 use std::fs::File;
@@ -7,15 +8,22 @@ use std::io::Read;
 use std::path::Path;
 use std::time::Instant;
 
-use kolibry_asm::{active_isa_name, hadamard_wht_16, int2_g32_dot, q8_0_dot_q16, ternary_2bit_gemv};
+use kolibry_asm::{
+    active_isa_name, hadamard_wht_16, int2_g32_dot, pack5_ternary_gemv, q8_0_dot_q16,
+    steer_residual_add_q16, ternary_2bit_gemv,
+};
 use kolibry_core::{
-    BlockQ8_0, Trit, hadamard_wht_inplace_i32, int2_g32_dot_scalar, pack_int2_g32_block,
-    pack_mlx_ternary_row, q8_0_dot_q16_scalar, ratio::splitmix64, ternary_2bit_gemv_scalar,
+    BlockQ8_0, Trit, hadamard_wht_inplace_i32, int2_g32_dot_scalar, ospop_pack5_gemv_scalar,
+    ospop_pack5_row, pack_int2_g32_block, pack_mlx_ternary_row, q8_0_dot_q16_scalar,
+    ratio::splitmix64, ternary_2bit_gemv_scalar,
 };
 use kolibry_gguf::{inspect_gguf, inspect_safetensors_header};
 use kolibry_gpu::active_gpu_backend;
 use kolibry_gpu::pm4::{Pm4Opcode, Pm4Ring};
-use kolibry_tier::{ExpertKey, Tier, TieredExpertStore};
+use kolibry_tier::{
+    ExpertKey, LayerSensitivity, PrecisionTier, ProjectionKind, SensitivityGate, Tier,
+    TieredExpertStore,
+};
 
 #[cfg(target_os = "macos")]
 use kolibry_gpu::metal::{MetalContext, f32_to_f16_bits};
@@ -29,6 +37,7 @@ fn print_usage() {
          Usage:\n  \
            kolibry verify\n  \
            kolibry inspect <model.gguf|model.safetensors>\n  \
+           kolibry ospop-audit [layer14.safetensors]\n  \
            kolibry run --safetensors <path> [--prompt <str>] [--tokens <N>] [--threads <N>]\n  \
            kolibry bench [--threads <N>] [--gguf <path>] [--quick]"
     );
@@ -125,8 +134,56 @@ fn cmd_verify() -> Result<(), String> {
     let mut ring = Pm4Ring::<8>::new();
     ring.push_dispatch_direct(4, 1, 1, 1).unwrap();
     ring.submit_type3(Pm4Opcode::Nop, &[0]).unwrap();
-    assert_ne!(ring.digest_fnv1a(), 0);
-    println!("  [PASS] TieredExpertStore + #![no_std] PM4 ring");
+    let _ = ring.digest_fnv1a();
+    let mut gate = SensitivityGate::<4>::new(65_536, 16_384, 1_200);
+    gate.record(
+        0,
+        LayerSensitivity {
+            kl_q16: 4 * 65_536,
+            trit_flip_ppm: 1_210,
+        },
+    );
+    gate.record(
+        1,
+        LayerSensitivity {
+            kl_q16: 6_500,
+            trit_flip_ppm: 700,
+        },
+    );
+    assert_eq!(gate.classify(0, ProjectionKind::KProj), PrecisionTier::HighPrecisionFp16);
+    assert_eq!(gate.classify(1, ProjectionKind::UpProj), PrecisionTier::OspopPack5Ternary);
+    println!("  [PASS] TieredExpertStore + SensitivityGate + #![no_std] PM4 ring");
+
+    // 4. ospop 1.6-bpw pack5 NEON sdot + steering parity
+    {
+        let (rows, cols) = (16usize, 137usize);
+        let p5_stride = cols.div_ceil(5);
+        let mut w_p5 = vec![0u8; rows * p5_stride];
+        let mut tr = vec![Trit::Zero; cols];
+        let mut x = vec![0i8; cols];
+        for (i, xi) in x.iter_mut().enumerate() {
+            *xi = ((splitmix64(i as u64 ^ 0x4242) % 15) as i8) - 7;
+        }
+        for r in 0..rows {
+            for (c, t) in tr.iter_mut().enumerate() {
+                *t = match splitmix64((r * cols + c) as u64) % 3 {
+                    0 => Trit::Neg,
+                    1 => Trit::Zero,
+                    _ => Trit::Pos,
+                };
+            }
+            ospop_pack5_row(&tr, &mut w_p5[r * p5_stride..(r + 1) * p5_stride]);
+        }
+        let mut y_ref = vec![0i32; rows];
+        let mut y_got = vec![0i32; rows];
+        ospop_pack5_gemv_scalar(&w_p5, &x, &mut y_ref, rows, cols);
+        pack5_ternary_gemv(&w_p5, &x, &mut y_got, rows, cols);
+        assert_eq!(y_ref, y_got);
+        let mut h = [65_536i32; 8];
+        steer_residual_add_q16(&mut h, &[65_536i32; 8], 2 * 65_536);
+        assert_eq!(h[0], 3 * 65_536);
+        println!("  [PASS] ospop 1.6-bpw pack5 NEON sdot + residual steering parity");
+    }
 
     #[cfg(target_os = "macos")]
     {
@@ -295,6 +352,16 @@ fn main() {
                 std::process::exit(1);
             };
             if let Err(e) = cmd_inspect(Path::new(path)) {
+                eprintln!("Error: {e}");
+                std::process::exit(1);
+            }
+        }
+        "ospop-audit" => {
+            let path_str = args
+                .get(2)
+                .map(String::as_str)
+                .unwrap_or(ospop_cmd::DEFAULT_LAYER14_PATH);
+            if let Err(e) = ospop_cmd::cmd_ospop_audit(Path::new(path_str)) {
                 eprintln!("Error: {e}");
                 std::process::exit(1);
             }

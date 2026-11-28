@@ -581,3 +581,103 @@ kernel void kolibry_q4k_gemv_f32(
         y_out[row] = total;
     }
 }
+
+// 11. Branchless SIMD ALU decode for 1.6-bpw omnispherepop `pack5` byte (0..=242 -> 5 trits).
+// Uses exact unsigned reciprocal divide `(v * 171u) >> 9u == v / 3u` for all v <= 511.
+inline float kolibry_pack5_byte_dot(uint v, half4 x03, half x4) {
+    const uint q0 = (v  * 171u) >> 9u; const half t0 = half(int(v  - q0 * 3u) - 1);
+    const uint q1 = (q0 * 171u) >> 9u; const half t1 = half(int(q0 - q1 * 3u) - 1);
+    const uint q2 = (q1 * 171u) >> 9u; const half t2 = half(int(q1 - q2 * 3u) - 1);
+    const uint q3 = (q2 * 171u) >> 9u; const half t3 = half(int(q2 - q3 * 3u) - 1);
+    const half t4 = half(int(q3) - 1);
+    const half4 w = half4(t0, t1, t2, t3) * x03;
+    return float(w.x + w.y) + float(w.z + w.w) + float(t4 * x4);
+}
+
+// 2-row per SIMD group (`8` rows / 128-thread TG) `pack5` ternary GEMV supporting overwrite or
+// additive diff patching (`add_residual != 0`) for 1.58-bit GRPO ΔW overlays.
+kernel void kolibry_pack5_gemv_f32(
+    const device uint8_t* w_pack5      [[buffer(0)]],
+    const device half*    x_h16        [[buffer(1)]],
+    device float*         y_out        [[buffer(2)]],
+    constant uint&        rows         [[buffer(3)]],
+    constant uint&        cols         [[buffer(4)]],
+    constant float&       scale        [[buffer(5)]],
+    constant uint&        add_residual [[buffer(6)]],
+    uint                  tgid         [[threadgroup_position_in_grid]],
+    uint                  sgitg        [[simdgroup_index_in_threadgroup]],
+    uint                  lane         [[thread_index_in_simdgroup]]
+) {
+    const uint row0 = (tgid * 4u + sgitg) * 2u;
+    if (row0 >= rows) {
+        return;
+    }
+    const uint row1 = row0 + 1u;
+    const bool has_r1 = (row1 < rows);
+
+    const uint full_bytes = cols / 5u;
+    const uint row_bytes = (cols + 4u) / 5u;
+    const device uint8_t* r0 = w_pack5 + ulong(row0) * ulong(row_bytes);
+    const device uint8_t* r1 = has_r1 ? (w_pack5 + ulong(row1) * ulong(row_bytes)) : r0;
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+
+    for (uint b = lane; b < full_bytes; b += 32u) {
+        const uint col_base = b * 5u;
+        const half4 x03 = half4(
+            x_h16[col_base],
+            x_h16[col_base + 1u],
+            x_h16[col_base + 2u],
+            x_h16[col_base + 3u]
+        );
+        const half x4 = x_h16[col_base + 4u];
+        acc0 += kolibry_pack5_byte_dot(r0[b], x03, x4);
+        if (has_r1) {
+            acc1 += kolibry_pack5_byte_dot(r1[b], x03, x4);
+        }
+    }
+
+    if (full_bytes < row_bytes && lane == 0u) {
+        const uint col_base = full_bytes * 5u;
+        const uint rem = cols - col_base;
+        uint v0 = r0[full_bytes];
+        uint v1 = has_r1 ? r1[full_bytes] : 0u;
+        for (uint k = 0u; k < rem; ++k) {
+            const half xv = x_h16[col_base + k];
+            const uint q0 = (v0 * 171u) >> 9u;
+            acc0 += float(half(int(v0 - q0 * 3u) - 1) * xv);
+            v0 = q0;
+            if (has_r1) {
+                const uint q1 = (v1 * 171u) >> 9u;
+                acc1 += float(half(int(v1 - q1 * 3u) - 1) * xv);
+                v1 = q1;
+            }
+        }
+    }
+
+    const float s0 = simd_sum(acc0) * scale;
+    const float s1 = simd_sum(acc1) * scale;
+    if (lane == 0u) {
+        if (add_residual != 0u) {
+            y_out[row0] += s0;
+            if (has_r1) y_out[row1] += s1;
+        } else {
+            y_out[row0] = s0;
+            if (has_r1) y_out[row1] = s1;
+        }
+    }
+}
+
+// 12. Mechanistic activation steering (`x += alpha * steer_vec`, e.g. L22 α=2.0).
+kernel void kolibry_steer_add_f32(
+    device float*       x         [[buffer(0)]],
+    const device float* steer_vec [[buffer(1)]],
+    constant uint&      dim       [[buffer(2)]],
+    constant float&     alpha     [[buffer(3)]],
+    uint                tid       [[thread_position_in_grid]]
+) {
+    if (tid < dim) {
+        x[tid] += alpha * steer_vec[tid];
+    }
+}

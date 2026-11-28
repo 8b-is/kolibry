@@ -6,8 +6,10 @@
 
 pub mod policy;
 pub mod router;
+pub mod sensitivity;
 pub mod store;
 
 pub use policy::*;
 pub use router::*;
+pub use sensitivity::*;
 pub use store::*;

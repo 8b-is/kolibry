@@ -233,6 +233,8 @@ mod tests {
                 w_up_scale: 0.05,
                 w_down_packed: &w_dim_hid,
                 w_down_scale: 0.05,
+                steer_vec_f32: None,
+                steer_alpha: 0.0,
             };
             let mut model = MetalResidentModel::new(
                 &ctx,
@@ -248,6 +250,107 @@ mod tests {
             let tok = model.forward_logits(1, 0, &mut logits).unwrap();
             assert!(tok < 64);
             assert!(logits.iter().all(|v| v.is_finite()));
+
+            // 5. Contrastive L1 steering shifts model logits deterministically
+            let steer_vec = [0.75f32; 64];
+            let mut layer_steered = layer;
+            layer_steered.steer_vec_f32 = Some(&steer_vec);
+            layer_steered.steer_alpha = 2.0;
+            let mut steered_model = MetalResidentModel::new(
+                &ctx,
+                cfg,
+                &emb,
+                &lm_head,
+                0.05,
+                &norm,
+                &[layer_steered, layer],
+            )
+            .unwrap();
+            let mut steered_logits = vec![0.0f32; 64];
+            let _ = steered_model.forward_logits(1, 0, &mut steered_logits).unwrap();
+            assert!(steered_logits.iter().all(|v| v.is_finite()));
+            let max_delta = logits
+                .iter()
+                .zip(steered_logits.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(max_delta > 1e-4, "expected steering to alter logits, got delta {max_delta}");
+        }
+
+        // 6. Native 1.6-bpw ospop pack5 Metal ALU + diff overlay parity (aligned & tail)
+        {
+            use super::metal::Pack5DiffOverlay;
+            use kolibry_core::{ospop_pack5_gemv_scalar, ospop_pack5_row};
+            for &(rows, cols) in &[(32usize, 256usize), (13usize, 137usize)] {
+                let p5_stride = cols.div_ceil(5);
+                let mut w_base = vec![0u8; rows * p5_stride];
+                let mut w_delta = vec![0u8; rows * p5_stride];
+                let mut tr_b = vec![Trit::Zero; cols];
+                let mut tr_d = vec![Trit::Zero; cols];
+                let mut x_i8 = vec![0i8; cols];
+                let mut x_h16 = vec![0u16; cols];
+                for i in 0..cols {
+                    let v = ((splitmix64(i as u64 ^ 0x55AA) % 13) as i8) - 6;
+                    x_i8[i] = v;
+                    x_h16[i] = f32_to_f16_bits(v as f32);
+                }
+                for r in 0..rows {
+                    for c in 0..cols {
+                        tr_b[c] = match splitmix64(((r * cols + c) as u64) + 1) % 3 {
+                            0 => Trit::Neg,
+                            1 => Trit::Zero,
+                            _ => Trit::Pos,
+                        };
+                        tr_d[c] = match splitmix64(((r * cols + c) as u64) + 999) % 3 {
+                            0 => Trit::Neg,
+                            1 => Trit::Zero,
+                            _ => Trit::Pos,
+                        };
+                    }
+                    ospop_pack5_row(&tr_b, &mut w_base[r * p5_stride..(r + 1) * p5_stride]);
+                    ospop_pack5_row(&tr_d, &mut w_delta[r * p5_stride..(r + 1) * p5_stride]);
+                }
+
+                let mut exp_b = vec![0i32; rows];
+                let mut exp_d = vec![0i32; rows];
+                ospop_pack5_gemv_scalar(&w_base, &x_i8, &mut exp_b, rows, cols);
+                ospop_pack5_gemv_scalar(&w_delta, &x_i8, &mut exp_d, rows, cols);
+
+                let mut scratch = ctx
+                    .create_gemv_scratch(w_base.len(), cols * 2, rows * 4)
+                    .unwrap();
+                scratch.upload_weights(&w_base).unwrap();
+                scratch.upload_x_f16(&x_h16).unwrap();
+                let mut gpu_b = vec![0.0f32; rows];
+                scratch
+                    .gemv_pack5_f32(&ctx, rows, cols, 0.5, 1, Some(&mut gpu_b))
+                    .unwrap();
+                for r in 0..rows {
+                    let diff = (gpu_b[r] - (exp_b[r] as f32) * 0.5).abs();
+                    assert!(diff < 0.05, "pack5 {rows}x{cols} row {r}: {} vs {}", gpu_b[r], (exp_b[r] as f32) * 0.5);
+                }
+
+                let mut gpu_diff = vec![0.0f32; rows];
+                ctx.gemv_pack5_diff_overlay_f32(
+                    Pack5DiffOverlay {
+                        base_pack5: &w_base,
+                        base_scale: 0.5,
+                        delta_pack5: &w_delta,
+                        delta_scale: 0.125,
+                        rows,
+                        cols,
+                    },
+                    &x_h16,
+                    Some(&mut gpu_diff),
+                    1,
+                )
+                .unwrap();
+                for r in 0..rows {
+                    let expected = (exp_b[r] as f32) * 0.5 + (exp_d[r] as f32) * 0.125;
+                    let diff = (gpu_diff[r] - expected).abs();
+                    assert!(diff < 0.05, "pack5 diff {rows}x{cols} row {r}: {} vs {expected}", gpu_diff[r]);
+                }
+            }
         }
     }
 }

@@ -41,6 +41,8 @@ struct KolibryMetalLayerDescC {
     w_up_scale: f32,
     w_down_packed: *const u8,
     w_down_scale: f32,
+    steer_vec_f32: *const f32,
+    steer_alpha: f32,
 }
 
 #[derive(Copy, Clone)]
@@ -61,6 +63,18 @@ pub struct MetalLayerWeights<'a> {
     pub w_up_scale: f32,
     pub w_down_packed: &'a [u8],
     pub w_down_scale: f32,
+    pub steer_vec_f32: Option<&'a [f32]>,
+    pub steer_alpha: f32,
+}
+
+#[derive(Copy, Clone)]
+pub struct Pack5DiffOverlay<'a> {
+    pub base_pack5: &'a [u8],
+    pub base_scale: f32,
+    pub delta_pack5: &'a [u8],
+    pub delta_scale: f32,
+    pub rows: usize,
+    pub cols: usize,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -126,6 +140,30 @@ unsafe extern "C" {
         scale: f32,
         iters: u32,
         y_out: *mut f32,
+    ) -> i32;
+    fn kolibry_metal_scratch_gemv_pack5_f32(
+        ctx_ptr: *mut c_void,
+        scratch_ptr: *mut c_void,
+        rows: u32,
+        cols: u32,
+        scale: f32,
+        add_residual: u32,
+        iters: u32,
+        y_out: *mut f32,
+    ) -> i32;
+    fn kolibry_metal_run_pack5_diff_f32(
+        ctx_ptr: *mut c_void,
+        w_base: *const u8,
+        w_base_bytes: usize,
+        base_scale: f32,
+        w_delta: *const u8,
+        w_delta_bytes: usize,
+        delta_scale: f32,
+        x_h16: *const u16,
+        y_out: *mut f32,
+        rows: u32,
+        cols: u32,
+        iters: u32,
     ) -> i32;
 
     fn kolibry_metal_run_int2_g32_i8(
@@ -363,6 +401,54 @@ impl MetalContext {
             Err(GpuError::BridgeFailed(rc))
         }
     }
+
+    pub fn gemv_pack5_diff_overlay_f32(
+        &self,
+        overlay: Pack5DiffOverlay<'_>,
+        x_h16: &[u16],
+        y_out: Option<&mut [f32]>,
+        iters: u32,
+    ) -> Result<(), GpuError> {
+        let needed = overlay.rows * overlay.cols.div_ceil(5);
+        if overlay.rows == 0
+            || overlay.cols == 0
+            || overlay.base_pack5.len() < needed
+            || overlay.delta_pack5.len() < needed
+            || x_h16.len() < overlay.cols
+        {
+            return Err(GpuError::InvalidDimensions);
+        }
+        let out_ptr = match y_out {
+            Some(buf) => {
+                if buf.len() < overlay.rows {
+                    return Err(GpuError::InvalidDimensions);
+                }
+                buf.as_mut_ptr()
+            }
+            None => core::ptr::null_mut(),
+        };
+        let rc = unsafe {
+            kolibry_metal_run_pack5_diff_f32(
+                self.ptr.as_ptr(),
+                overlay.base_pack5.as_ptr(),
+                needed,
+                overlay.base_scale,
+                overlay.delta_pack5.as_ptr(),
+                needed,
+                overlay.delta_scale,
+                x_h16.as_ptr(),
+                out_ptr,
+                overlay.rows as u32,
+                overlay.cols as u32,
+                iters,
+            )
+        };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(GpuError::BridgeFailed(rc))
+        }
+    }
 }
 
 pub struct MetalGemvScratch {
@@ -480,6 +566,69 @@ impl MetalGemvScratch {
             Err(GpuError::BridgeFailed(rc))
         }
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_pack5_inner(
+        &mut self,
+        ctx: &MetalContext,
+        rows: usize,
+        cols: usize,
+        scale: f32,
+        add_residual: bool,
+        iters: u32,
+        y_out: Option<&mut [f32]>,
+    ) -> Result<(), GpuError> {
+        let out_ptr = match y_out {
+            Some(buf) => {
+                if buf.len() < rows {
+                    return Err(GpuError::InvalidDimensions);
+                }
+                buf.as_mut_ptr()
+            }
+            None => core::ptr::null_mut(),
+        };
+        let rc = unsafe {
+            kolibry_metal_scratch_gemv_pack5_f32(
+                ctx.ptr.as_ptr(),
+                self.ptr.as_ptr(),
+                rows as u32,
+                cols as u32,
+                scale,
+                u32::from(add_residual),
+                iters,
+                out_ptr,
+            )
+        };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(GpuError::BridgeFailed(rc))
+        }
+    }
+
+    pub fn gemv_pack5_f32(
+        &mut self,
+        ctx: &MetalContext,
+        rows: usize,
+        cols: usize,
+        scale: f32,
+        iters: u32,
+        y_out: Option<&mut [f32]>,
+    ) -> Result<(), GpuError> {
+        self.run_pack5_inner(ctx, rows, cols, scale, false, iters, y_out)
+    }
+
+    pub fn gemv_pack5_add_f32(
+        &mut self,
+        ctx: &MetalContext,
+        rows: usize,
+        cols: usize,
+        scale: f32,
+        iters: u32,
+        y_out: Option<&mut [f32]>,
+    ) -> Result<(), GpuError> {
+        self.run_pack5_inner(ctx, rows, cols, scale, true, iters, y_out)
+    }
 }
 
 pub struct MetalResidentModel {
@@ -540,6 +689,7 @@ impl MetalResidentModel {
                 || l.w_gate_packed.len() < hid * dim_packed
                 || l.w_up_packed.len() < hid * dim_packed
                 || l.w_down_packed.len() < dim * hid_packed
+                || l.steer_vec_f32.is_some_and(|v| v.len() < dim)
             {
                 return Err(GpuError::InvalidDimensions);
             }
@@ -560,6 +710,8 @@ impl MetalResidentModel {
                 w_up_scale: l.w_up_scale,
                 w_down_packed: l.w_down_packed.as_ptr(),
                 w_down_scale: l.w_down_scale,
+                steer_vec_f32: l.steer_vec_f32.map_or(core::ptr::null(), <[f32]>::as_ptr),
+                steer_alpha: l.steer_alpha,
             });
         }
 

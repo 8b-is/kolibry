@@ -253,6 +253,16 @@ impl KolibryModel {
 
     #[cfg(target_os = "macos")]
     pub fn as_metal_config_and_layers(&self) -> (MetalModelConfig, Vec<MetalLayerWeights<'_>>) {
+        self.as_metal_config_and_layers_steered(None, &[], 0.0)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn as_metal_config_and_layers_steered<'a>(
+        &'a self,
+        steer_layer: Option<usize>,
+        steer_vec: &'a [f32],
+        steer_alpha: f32,
+    ) -> (MetalModelConfig, Vec<MetalLayerWeights<'a>>) {
         let mcfg = MetalModelConfig {
             n_layers: self.cfg.n_layers as u32,
             dim: self.cfg.dim as u32,
@@ -267,11 +277,12 @@ impl KolibryModel {
             rope_neox: u32::from(self.cfg.rope_neox),
         };
         let mut layers = Vec::with_capacity(self.layers.len());
-        for l in &self.layers {
+        for (l_idx, l) in self.layers.iter().enumerate() {
             let wg = l
                 .w_gate
                 .as_ref()
                 .expect("Metal resident SwiGLU requires gate projection");
+            let apply_steer = steer_layer == Some(l_idx) && !steer_vec.is_empty();
             layers.push(MetalLayerWeights {
                 attn_norm_f32: &l.attn_norm,
                 ffn_norm_f32: &l.ffn_norm,
@@ -289,6 +300,8 @@ impl KolibryModel {
                 w_up_scale: l.w_up.scale,
                 w_down_packed: &l.w_down.packed,
                 w_down_scale: l.w_down.scale,
+                steer_vec_f32: apply_steer.then_some(steer_vec),
+                steer_alpha: if apply_steer { steer_alpha } else { 0.0 },
             });
         }
         (mcfg, layers)

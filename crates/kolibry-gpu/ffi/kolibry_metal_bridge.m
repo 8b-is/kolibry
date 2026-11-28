@@ -36,6 +36,8 @@ typedef struct KolibryMetalLayerDescC {
     float          w_up_scale;
     const uint8_t* w_down_packed;
     float          w_down_scale;
+    const float*   steer_vec_f32;
+    float          steer_alpha;
 } KolibryMetalLayerDescC;
 
 @interface KolibryMetalCtxObj : NSObject
@@ -51,6 +53,8 @@ typedef struct KolibryMetalLayerDescC {
 @property (nonatomic, strong) id<MTLComputePipelineState> pso_argmax_f32;
 @property (nonatomic, strong) id<MTLComputePipelineState> pso_int2_g32_i8;
 @property (nonatomic, strong) id<MTLComputePipelineState> pso_q4k_f32;
+@property (nonatomic, strong) id<MTLComputePipelineState> pso_pack5_gemv_f32;
+@property (nonatomic, strong) id<MTLComputePipelineState> pso_steer_add_f32;
 @end
 
 @implementation KolibryMetalCtxObj
@@ -88,6 +92,7 @@ typedef struct KolibryMetalLayerDescC {
 @property (nonatomic, strong) id<MTLBuffer> buf_w_down;
 @property (nonatomic, strong) id<MTLBuffer> buf_k_cache;
 @property (nonatomic, strong) id<MTLBuffer> buf_v_cache;
+@property (nonatomic, strong) id<MTLBuffer> buf_steer_vec;
 @property (nonatomic, assign) float wq_scale;
 @property (nonatomic, assign) float wk_scale;
 @property (nonatomic, assign) float wv_scale;
@@ -95,6 +100,7 @@ typedef struct KolibryMetalLayerDescC {
 @property (nonatomic, assign) float w_gate_scale;
 @property (nonatomic, assign) float w_up_scale;
 @property (nonatomic, assign) float w_down_scale;
+@property (nonatomic, assign) float steer_alpha;
 @end
 
 @implementation KolibryMetalLayerObj
@@ -201,11 +207,13 @@ void* kolibry_metal_ctx_create_from_data(
         obj.pso_argmax_f32    = kolibry_make_pso(dev, lib, @"kolibry_argmax_f32");
         obj.pso_int2_g32_i8   = kolibry_make_pso(dev, lib, @"kolibry_int2_g32_gemv_i8");
         obj.pso_q4k_f32       = kolibry_make_pso(dev, lib, @"kolibry_q4k_gemv_f32");
+        obj.pso_pack5_gemv_f32 = kolibry_make_pso(dev, lib, @"kolibry_pack5_gemv_f32");
+        obj.pso_steer_add_f32  = kolibry_make_pso(dev, lib, @"kolibry_steer_add_f32");
 
         if (!obj.pso_gemv_i8_exact || !obj.pso_gemv_lut_f32 || !obj.pso_swiglu_lut_f32 ||
             !obj.pso_embed_f32 || !obj.pso_rmsnorm_h16 || !obj.pso_rope_kv_write ||
             !obj.pso_gqa_attn_h16 || !obj.pso_argmax_f32 || !obj.pso_int2_g32_i8 ||
-            !obj.pso_q4k_f32) {
+            !obj.pso_q4k_f32 || !obj.pso_pack5_gemv_f32 || !obj.pso_steer_add_f32) {
             return NULL;
         }
 
@@ -362,6 +370,107 @@ int kolibry_metal_scratch_gemv_lut_f32(
     }
 }
 
+int kolibry_metal_scratch_gemv_pack5_f32(
+    void* ctx_ptr,
+    void* scratch_ptr,
+    uint32_t rows,
+    uint32_t cols,
+    float scale,
+    uint32_t add_residual,
+    uint32_t iters,
+    float* y_out
+) {
+    if (!ctx_ptr || !scratch_ptr || iters == 0) return -1;
+    @autoreleasepool {
+        KolibryMetalCtxObj* ctx = (__bridge KolibryMetalCtxObj*)ctx_ptr;
+        KolibryMetalGemvScratchObj* sc = (__bridge KolibryMetalGemvScratchObj*)scratch_ptr;
+        if ((size_t)cols * 2 > sc.cap_x || (size_t)rows * sizeof(float) > sc.cap_y) return -2;
+
+        id<MTLCommandBuffer> cb = [ctx.queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:ctx.pso_pack5_gemv_f32];
+        [enc setBuffer:sc.buf_w offset:0 atIndex:0];
+        [enc setBuffer:sc.buf_x offset:0 atIndex:1];
+        [enc setBuffer:sc.buf_y offset:0 atIndex:2];
+        [enc setBytes:&rows length:sizeof(uint32_t) atIndex:3];
+        [enc setBytes:&cols length:sizeof(uint32_t) atIndex:4];
+        [enc setBytes:&scale length:sizeof(float) atIndex:5];
+        [enc setBytes:&add_residual length:sizeof(uint32_t) atIndex:6];
+        MTLSize tgs = MTLSizeMake((rows + 7u) >> 3, 1, 1);
+        MTLSize thr = MTLSizeMake(128, 1, 1);
+        for (uint32_t i = 0; i < iters; ++i) {
+            [enc dispatchThreadgroups:tgs threadsPerThreadgroup:thr];
+        }
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) return -3;
+
+        if (y_out) {
+            memcpy(y_out, sc.buf_y.contents, (size_t)rows * sizeof(float));
+        }
+        return 0;
+    }
+}
+
+int kolibry_metal_run_pack5_diff_f32(
+    void* ctx_ptr,
+    const uint8_t* w_base,
+    size_t w_base_bytes,
+    float base_scale,
+    const uint8_t* w_delta,
+    size_t w_delta_bytes,
+    float delta_scale,
+    const uint16_t* x_h16,
+    float* y_out,
+    uint32_t rows,
+    uint32_t cols,
+    uint32_t iters
+) {
+    if (!ctx_ptr || !w_base || !w_delta || !x_h16 || iters == 0) return -1;
+    @autoreleasepool {
+        KolibryMetalCtxObj* ctx = (__bridge KolibryMetalCtxObj*)ctx_ptr;
+        id<MTLBuffer> bb = kolibry_shared_buf_from_bytes(ctx.device, w_base, w_base_bytes);
+        id<MTLBuffer> bd = kolibry_shared_buf_from_bytes(ctx.device, w_delta, w_delta_bytes);
+        id<MTLBuffer> bx = kolibry_shared_buf_from_bytes(ctx.device, x_h16, (size_t)cols * sizeof(uint16_t));
+        id<MTLBuffer> by = kolibry_shared_buf_from_bytes(ctx.device, NULL, (size_t)rows * sizeof(float));
+        if (!bb || !bd || !bx || !by) return -2;
+
+        const uint32_t zero_u = 0u;
+        const uint32_t one_u = 1u;
+        MTLSize tgs = MTLSizeMake((rows + 7u) >> 3, 1, 1);
+        MTLSize thr = MTLSizeMake(128, 1, 1);
+
+        id<MTLCommandBuffer> cb = [ctx.queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:ctx.pso_pack5_gemv_f32];
+        for (uint32_t i = 0; i < iters; ++i) {
+            [enc setBuffer:bb offset:0 atIndex:0];
+            [enc setBuffer:bx offset:0 atIndex:1];
+            [enc setBuffer:by offset:0 atIndex:2];
+            [enc setBytes:&rows length:sizeof(uint32_t) atIndex:3];
+            [enc setBytes:&cols length:sizeof(uint32_t) atIndex:4];
+            [enc setBytes:&base_scale length:sizeof(float) atIndex:5];
+            [enc setBytes:&zero_u length:sizeof(uint32_t) atIndex:6];
+            [enc dispatchThreadgroups:tgs threadsPerThreadgroup:thr];
+
+            [enc setBuffer:bd offset:0 atIndex:0];
+            [enc setBytes:&delta_scale length:sizeof(float) atIndex:5];
+            [enc setBytes:&one_u length:sizeof(uint32_t) atIndex:6];
+            [enc dispatchThreadgroups:tgs threadsPerThreadgroup:thr];
+        }
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) return -3;
+
+        if (y_out) {
+            memcpy(y_out, by.contents, (size_t)rows * sizeof(float));
+        }
+        return 0;
+    }
+}
+
 int kolibry_metal_run_int2_g32_i8(
     void* ctx_ptr,
     const uint8_t* codes,
@@ -507,6 +616,9 @@ void* kolibry_metal_model_create(
             lo.buf_w_down    = kolibry_shared_buf_from_bytes(ctx.device, ld->w_down_packed, dim * hid_packed);
             lo.buf_k_cache   = kolibry_shared_buf_from_bytes(ctx.device, NULL, kv_cache_bytes);
             lo.buf_v_cache   = kolibry_shared_buf_from_bytes(ctx.device, NULL, kv_cache_bytes);
+            lo.buf_steer_vec = ld->steer_vec_f32
+                ? kolibry_shared_buf_from_bytes(ctx.device, ld->steer_vec_f32, dim * sizeof(float))
+                : nil;
             lo.wq_scale = ld->wq_scale;
             lo.wk_scale = ld->wk_scale;
             lo.wv_scale = ld->wv_scale;
@@ -514,10 +626,12 @@ void* kolibry_metal_model_create(
             lo.w_gate_scale = ld->w_gate_scale;
             lo.w_up_scale   = ld->w_up_scale;
             lo.w_down_scale = ld->w_down_scale;
+            lo.steer_alpha  = ld->steer_alpha;
 
             if (!lo.buf_attn_norm || !lo.buf_ffn_norm || !lo.buf_wq || !lo.buf_wk ||
                 !lo.buf_wv || !lo.buf_wo || !lo.buf_w_gate || !lo.buf_w_up ||
-                !lo.buf_w_down || !lo.buf_k_cache || !lo.buf_v_cache) {
+                !lo.buf_w_down || !lo.buf_k_cache || !lo.buf_v_cache ||
+                (ld->steer_vec_f32 && !lo.buf_steer_vec)) {
                 return NULL;
             }
             [m.layers addObject:lo];
@@ -693,6 +807,17 @@ int kolibry_metal_model_forward(
             [enc setBytes:&wd_s length:sizeof(float) atIndex:5];
             [enc setBytes:&one_u length:sizeof(uint32_t) atIndex:6];
             [enc dispatchThreadgroups:MTLSizeMake((dim + 7u) >> 3, 1, 1) threadsPerThreadgroup:thr_128];
+
+            if (lo.buf_steer_vec != nil && lo.steer_alpha != 0.0f) {
+                const float s_alpha = lo.steer_alpha;
+                [enc setComputePipelineState:ctx.pso_steer_add_f32];
+                [enc setBuffer:m.buf_x_f32 offset:0 atIndex:0];
+                [enc setBuffer:lo.buf_steer_vec offset:0 atIndex:1];
+                [enc setBytes:&dim length:sizeof(uint32_t) atIndex:2];
+                [enc setBytes:&s_alpha length:sizeof(float) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake((dim + 255u) >> 8, 1, 1)
+                    threadsPerThreadgroup:thr_256];
+            }
         }
 
         // 3. Final RMSNorm -> LM head -> Argmax

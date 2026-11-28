@@ -55,6 +55,36 @@ pub const fn active_isa_name() -> &'static str {
     }
 }
 
+/// Bare-metal `omnispherepop` 1.6-bpw `pack5` ternary GEMV (`y_out[..rows] = W * x`).
+#[inline]
+pub fn pack5_ternary_gemv(
+    w_pack5: &[u8],
+    x: &[i8],
+    y_out: &mut [i32],
+    rows: usize,
+    cols: usize,
+) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        aarch64::pack5_ternary_gemv_neon(w_pack5, x, y_out, rows, cols);
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        kolibry_core::ospop_pack5_gemv_scalar(w_pack5, x, y_out, rows, cols);
+    }
+}
+
+/// In-place saturating Q15.16 contrastive activation steering (`h += (alpha * steer) >> 16`).
+#[inline]
+pub fn steer_residual_add_q16(hidden_q16: &mut [i32], steer_q16: &[i32], alpha_q16: i32) {
+    assert_eq!(hidden_q16.len(), steer_q16.len(), "steering vector dim mismatch");
+    for (h, &s) in hidden_q16.iter_mut().zip(steer_q16.iter()) {
+        let delta = ((s as i64) * (alpha_q16 as i64)) >> 16;
+        let next = (*h as i64) + delta;
+        *h = next.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+    }
+}
+
 /// 4-row tiled 2-bit packed ternary GEMV (`y_out[..rows] = W * x`).
 #[inline]
 pub fn ternary_2bit_gemv(
@@ -250,5 +280,45 @@ mod tests {
         kolibry_core::hadamard_wht_inplace_i32(&mut wht_ref);
         hadamard_wht_16(&mut wht);
         assert_eq!(wht, wht_ref);
+    }
+
+    #[test]
+    fn pack5_neon_gemv_and_steering_exact_parity() {
+        let mut seed = 0xCAFE_BABE_1234_5678u64;
+        for &(rows, cols) in &[(0usize, 0usize), (4, 5), (13, 137), (16, 80), (32, 256)] {
+            let stride = cols.div_ceil(5);
+            let mut w_pack5 = vec![0u8; rows * stride];
+            let mut trits = vec![kolibry_core::Trit::Zero; cols];
+            for r in 0..rows {
+                for (c, t) in trits.iter_mut().enumerate() {
+                    seed = splitmix64(seed);
+                    *t = match (seed ^ (r as u64 + c as u64)) % 3 {
+                        0 => kolibry_core::Trit::Neg,
+                        1 => kolibry_core::Trit::Zero,
+                        _ => kolibry_core::Trit::Pos,
+                    };
+                }
+                kolibry_core::ospop_pack5_row(&trits, &mut w_pack5[r * stride..(r + 1) * stride]);
+            }
+            let mut x = vec![0i8; cols];
+            for xi in &mut x {
+                seed = splitmix64(seed);
+                *xi = (seed & 0xFF) as i8;
+            }
+            if cols >= 2 {
+                x[0] = i8::MIN;
+                x[cols - 1] = i8::MAX;
+            }
+            let mut expected = vec![0i32; rows];
+            let mut got = vec![-777i32; rows];
+            kolibry_core::ospop_pack5_gemv_scalar(&w_pack5, &x, &mut expected, rows, cols);
+            pack5_ternary_gemv(&w_pack5, &x, &mut got, rows, cols);
+            assert_eq!(got, expected, "pack5 parity mismatch rows={rows} cols={cols}");
+        }
+
+        let mut h = [100_000i32, -200_000, i32::MAX - 10, i32::MIN + 10];
+        let s = [65_536i32, 65_536, 65_536, -65_536];
+        steer_residual_add_q16(&mut h, &s, 2 * 65_536);
+        assert_eq!(h, [231_072, -68_928, i32::MAX, i32::MIN]);
     }
 }

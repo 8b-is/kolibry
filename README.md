@@ -88,6 +88,13 @@ cargo run --release -p kolibry-cli -- ospop-audit
 cargo run --release -p kolibry-cli -- bench
 ```
 
+## DyadLang Verification & Causal Graph (`docs/dyad/`)
+
+Formally modeled (`KolibryTieredMoE`) and verified with `DyadZeroToHero v0.2.1` (`ModelingToolkit` `Tsit5` + causal graph audit):
+
+- Model & causal graph: [`docs/dyad/kolibry_tiered_moe.dyad`](./docs/dyad/kolibry_tiered_moe.dyad) · [`docs/dyad/kolibry_tiered_moe_graph.svg`](./docs/dyad/kolibry_tiered_moe_graph.svg)
+- Summary & verification receipt: [`docs/dyad/README.md`](./docs/dyad/README.md) · [`docs/dyad/verification_receipt.json`](./docs/dyad/verification_receipt.json)
+
 ## License
 
 Apache-2.0

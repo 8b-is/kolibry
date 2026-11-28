@@ -1,0 +1,30 @@
+# 8b-is/kolibry + MLX-QUANT: 3-Tier HotGpu/WarmRam/ColdStorage MoE Cache & pack5 Throughput
+
+component KolibryTieredMoE
+  "Target Zipf expert hit rate in HotGpu/WarmRam (Qwen3.6-35B-A3B)"
+  parameter hit_target::Real = 0.9583
+  "Promotion relaxation rate [1/s]"
+  parameter k_promote::Real = 2.4
+  "Peak Apple Metal ALU pack5 bandwidth [GB/s]"
+  parameter bw_metal_gbs::Real = 60.4
+  "Active model footprint per token [GB]"
+  parameter gbytes_per_tok::Real = 0.305
+
+  "Active GPU/RAM cache hit ratio in [0, 1]"
+  variable hit_gpu::Real = 0.58
+  "Residual cold-storage miss fraction"
+  variable miss_cold::Real
+  "Effective decode speed [tok/s]"
+  variable tok_per_sec::Real
+relations
+  miss_cold = 1.0 - hit_gpu
+  tok_per_sec = hit_gpu * (bw_metal_gbs / gbytes_per_tok)
+  der(hit_gpu) = k_promote * (hit_target - hit_gpu)
+end
+
+analysis KolibryCacheTransient
+  extends TransientAnalysis
+  model = KolibryTieredMoE()
+  start = 0.0
+  stop = 3.0
+end

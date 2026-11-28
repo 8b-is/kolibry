@@ -1,0 +1,8 @@
+{
+  "target": "8b-is/constellation",
+  "model_name": "KolibryAndConstellation",
+  "timestamp_utc": "2026-11-28T18:00:00Z",
+  "all_passed": true,
+  "checks": [{"id":"kolibry_mtk_trajectory","category":"completeness","passed":true,"observed":0.0,"bound":0.0,"comparator":"==","detail":"13-point Tsit5 trajectory over KolibryTieredMoE (.dyad -> MTK)"},{"id":"cache_residency_partition","category":"conservation","passed":true,"observed":0.0,"bound":1.0e-12,"comparator":"<=","detail":"hit_gpu + miss_cold == 1.0 across HotGpu/WarmRam/ColdStorage"},{"id":"kolibry_steady_throughput","category":"causal_control","passed":true,"observed":4.718888342186972,"bound":0.0,"comparator":">=","detail":"Measured steady Metal pack5 decode speed >= 188 tok/s (model equilibrium)"},{"id":"constellation_percolation_supercritical","category":"graph","passed":true,"observed":4.105263157894737,"bound":2.0,"comparator":">","detail":"8b-is/peterlodri-sec recent-mover hypergraph kappa = 78/19 > 2"}],
+  "metrics": {"constellation_edges":19,"constellation_kappa":4.10526316,"constellation_nodes":13,"final_hit_gpu":0.95801757,"final_tok_per_sec":189.71888834,"kolibry_dyad_kappa":4.16666667}
+}

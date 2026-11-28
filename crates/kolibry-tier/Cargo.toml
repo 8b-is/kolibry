@@ -1,0 +1,12 @@
+[package]
+name = "kolibry-tier"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "kolibry_tier"
+path = "src/lib.rs"
+
+[dependencies]
+kolibry-core = { path = "../kolibry-core" }

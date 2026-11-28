@@ -1,0 +1,11 @@
+[package]
+name = "kolibry-gguf"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "kolibry_gguf"
+path = "src/lib.rs"
+
+[dependencies]

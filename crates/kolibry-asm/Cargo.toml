@@ -1,0 +1,12 @@
+[package]
+name = "kolibry-asm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "kolibry_asm"
+path = "src/lib.rs"
+
+[dependencies]
+kolibry-core = { path = "../kolibry-core" }

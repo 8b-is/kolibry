@@ -1,0 +1,13 @@
+[package]
+name = "kolibry-gpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Kolibry GPU compute engine: Apple Metal (half4 LUT + single-CB resident decode), NVIDIA CUDA sm_89, and bare-metal AMD CDNA3 PM4 dispatch"
+
+[features]
+default = ["std"]
+std = ["dep:kolibry-core"]
+
+[dependencies]
+kolibry-core = { path = "../kolibry-core", optional = true }

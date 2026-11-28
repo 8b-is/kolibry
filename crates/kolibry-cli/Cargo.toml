@@ -1,0 +1,17 @@
+[package]
+name = "kolibry-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-dependency CLI runner and benchmark suite for Kolibry bare-metal ASM + #![no_std] Rust + Metal inference"
+
+[[bin]]
+name = "kolibry"
+path = "src/main.rs"
+
+[dependencies]
+kolibry-core = { path = "../kolibry-core" }
+kolibry-asm = { path = "../kolibry-asm" }
+kolibry-tier = { path = "../kolibry-tier" }
+kolibry-gguf = { path = "../kolibry-gguf" }
+kolibry-gpu = { path = "../kolibry-gpu" }
